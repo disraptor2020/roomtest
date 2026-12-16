@@ -98,7 +98,9 @@
   .b-title { font-weight: 600; word-break: break-word; }
   .b-user { font-size: 12px; color: #6b7280; margin: 2px 0 4px; }
   .legend { margin-top: 10px; font-size: 13px; color: #6b7280; }
-  .note { margin-top: 6px; font-size: 12px; color: #9ca3af; }
+  .note { margin-top: 6px; font-size: 12px; color: #9ca3af; min-height: 16px; }
+  button:disabled { opacity: .6; cursor: wait; }
+  .loading { opacity: .5; pointer-events: none; }
 </style>
 </head>
 <body>
@@ -140,7 +142,7 @@
       </table>
     </div>
     <div class="legend">กดช่อง "ว่าง" เพื่อจอง · ช่องสีเหลือง = การจองของคุณ</div>
-    <div class="note">เวอร์ชันสาธิต: ข้อมูลเก็บในเบราว์เซอร์นี้เท่านั้น ไม่แชร์ข้ามเครื่อง</div>
+    <div class="note" id="statusNote"></div>
   </main>
 </div>
 
@@ -153,22 +155,31 @@
   ];
   var START_HOUR = 8;
   var END_HOUR = 17; // ช่องสุดท้าย 16:00–17:00
+  var REFRESH_MS = 30000; // ดึงข้อมูลใหม่ทุก 30 วินาที ให้เห็นการจองของคนอื่น
 
-  // ---------- storage ----------
-  function load(key, fallback) {
-    try {
-      var raw = localStorage.getItem(key);
-      return raw === null ? fallback : JSON.parse(raw);
-    } catch (e) {
-      return fallback;
+  var currentUser = null;
+  var bookings = [];
+
+  // ---------- API ----------
+  function api(method, path, data) {
+    var opts = { method: method, headers: {} };
+    if (data) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(data);
     }
+    return fetch(path, opts).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (json) {
+        if (!r.ok) {
+          var err = new Error(json.error || "เกิดข้อผิดพลาด (" + r.status + ")");
+          err.status = r.status;
+          throw err;
+        }
+        return json;
+      });
+    }, function () {
+      throw new Error("เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ กรุณาตรวจสอบอินเทอร์เน็ต");
+    });
   }
-  function save(key, value) {
-    localStorage.setItem(key, JSON.stringify(value));
-  }
-  function getUsers() { return load("users", []); }
-  function getBookings() { return load("bookings", []); }
-  function getCurrentUser() { return load("currentUser", null); }
 
   // ---------- helpers ----------
   function pad(n) { return (n < 10 ? "0" : "") + n; }
@@ -180,14 +191,11 @@
   function slotLabel(hour) {
     return pad(hour) + ":00–" + pad(hour + 1) + ":00";
   }
-  // ช่องที่เวลาเริ่มผ่านไปแล้ว ถือว่าเป็นอดีต จองไม่ได้
+  // ช่องที่เวลาเริ่มผ่านไปแล้ว ถือว่าเป็นอดีต (เซิร์ฟเวอร์ตรวจซ้ำอีกชั้น)
   function isPast(date, hour) {
     var parts = date.split("-");
     var slotStart = new Date(+parts[0], +parts[1] - 1, +parts[2], hour, 0, 0);
     return slotStart.getTime() < Date.now();
-  }
-  function genId() {
-    return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   }
   function escapeHtml(s) {
     return String(s)
@@ -203,35 +211,71 @@
   var bookingView = document.getElementById("bookingView");
   var usernameInput = document.getElementById("username");
   var passwordInput = document.getElementById("password");
+  var loginBtn = document.getElementById("loginBtn");
+  var registerBtn = document.getElementById("registerBtn");
   var loginMsg = document.getElementById("loginMsg");
   var datePicker = document.getElementById("datePicker");
   var gridHead = document.getElementById("gridHead");
   var gridBody = document.getElementById("gridBody");
+  var statusNote = document.getElementById("statusNote");
 
   function showMsg(text, type) {
     loginMsg.textContent = text;
     loginMsg.className = "msg " + (type || "");
   }
+  function setBusy(busy) {
+    loginBtn.disabled = busy;
+    registerBtn.disabled = busy;
+  }
 
   // ---------- views ----------
-  function render() {
-    var user = getCurrentUser();
-    if (!user) {
-      bookingView.classList.add("hidden");
-      loginView.classList.remove("hidden");
-      return;
-    }
+  function showLogin() {
+    currentUser = null;
+    bookings = [];
+    bookingView.classList.add("hidden");
+    loginView.classList.remove("hidden");
+  }
+
+  function showBooking() {
     loginView.classList.add("hidden");
     bookingView.classList.remove("hidden");
-    document.getElementById("currentUserLabel").textContent = user;
+    document.getElementById("currentUserLabel").textContent = currentUser;
     if (!datePicker.value) datePicker.value = todayStr();
-    renderGrid();
+    loadBookings();
+  }
+
+  // ถ้า session หมดอายุ กลับไปหน้า login
+  function handleError(err) {
+    if (err.status === 401) {
+      showLogin();
+      showMsg("กรุณาเข้าสู่ระบบอีกครั้ง", "error");
+      return;
+    }
+    alert(err.message);
+  }
+
+  var loadSeq = 0;
+  function loadBookings() {
+    var date = datePicker.value;
+    var seq = ++loadSeq;
+    gridBody.classList.add("loading");
+    statusNote.textContent = "กำลังโหลด...";
+    return api("GET", "/api/bookings?date=" + encodeURIComponent(date)).then(function (res) {
+      if (seq !== loadSeq) return; // มีการโหลดใหม่กว่าแล้ว
+      bookings = res.bookings;
+      renderGrid();
+      statusNote.textContent = "อัปเดตล่าสุด " + new Date().toLocaleTimeString("th-TH");
+    }).catch(function (err) {
+      if (seq !== loadSeq) return;
+      statusNote.textContent = "";
+      handleError(err);
+    }).then(function () {
+      if (seq === loadSeq) gridBody.classList.remove("loading");
+    });
   }
 
   function renderGrid() {
-    var user = getCurrentUser();
     var date = datePicker.value;
-    var bookings = getBookings().filter(function (b) { return b.date === date; });
 
     var head = "<tr><th>เวลา</th>";
     ROOMS.forEach(function (r) { head += "<th>" + r.name + "</th>"; });
@@ -243,7 +287,7 @@
       ROOMS.forEach(function (r) {
         var b = bookings.find(function (x) { return x.roomId === r.id && x.hour === h; });
         if (b) {
-          var mine = b.username === user;
+          var mine = b.username === currentUser;
           body += "<td class='booked" + (mine ? " mine" : "") + "'>" +
             "<div class='b-title'>" + escapeHtml(b.title) + "</div>" +
             "<div class='b-user'>โดย " + escapeHtml(b.username) + "</div>" +
@@ -275,66 +319,58 @@
       showMsg("กรุณากรอกชื่อผู้ใช้และรหัสผ่าน", "error");
       return;
     }
-    var ok = getUsers().some(function (u) {
-      return u.username === c.username && u.password === c.password;
-    });
-    if (!ok) {
-      showMsg("ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง", "error");
-      return;
-    }
-    save("currentUser", c.username);
-    passwordInput.value = "";
-    showMsg("");
-    render();
+    setBusy(true);
+    showMsg("กำลังเข้าสู่ระบบ...");
+    api("POST", "/api/login", c).then(function (res) {
+      currentUser = res.username;
+      passwordInput.value = "";
+      showMsg("");
+      showBooking();
+    }).catch(function (err) {
+      showMsg(err.message, "error");
+    }).then(function () { setBusy(false); });
   });
 
-  document.getElementById("registerBtn").addEventListener("click", function () {
+  registerBtn.addEventListener("click", function () {
     var c = readCredentials();
     if (!c.username || !c.password) {
       showMsg("กรุณากรอกชื่อผู้ใช้และรหัสผ่าน", "error");
       return;
     }
-    var users = getUsers();
-    if (users.some(function (u) { return u.username === c.username; })) {
-      showMsg("ชื่อผู้ใช้นี้ถูกใช้แล้ว", "error");
-      return;
-    }
-    users.push({ username: c.username, password: c.password });
-    save("users", users);
-    showMsg("สมัครสมาชิกสำเร็จ กด \"เข้าสู่ระบบ\" ได้เลย", "success");
+    setBusy(true);
+    showMsg("กำลังสมัครสมาชิก...");
+    api("POST", "/api/register", c).then(function () {
+      showMsg("สมัครสมาชิกสำเร็จ กด \"เข้าสู่ระบบ\" ได้เลย", "success");
+    }).catch(function (err) {
+      showMsg(err.message, "error");
+    }).then(function () { setBusy(false); });
   });
 
   document.getElementById("logoutBtn").addEventListener("click", function () {
-    localStorage.removeItem("currentUser");
-    usernameInput.value = "";
-    passwordInput.value = "";
-    showMsg("");
-    render();
+    api("POST", "/api/logout").catch(function () {}).then(function () {
+      usernameInput.value = "";
+      passwordInput.value = "";
+      showMsg("");
+      showLogin();
+    });
   });
 
   // ---------- booking ----------
   datePicker.addEventListener("change", function () {
     if (!datePicker.value) datePicker.value = todayStr();
-    renderGrid();
+    loadBookings();
   });
 
   gridBody.addEventListener("click", function (e) {
-    var user = getCurrentUser();
-    if (!user) { render(); return; }
-
     var cancelBtn = e.target.closest("[data-cancel]");
     if (cancelBtn) {
       var id = cancelBtn.getAttribute("data-cancel");
-      var all = getBookings();
-      var target = all.find(function (b) { return b.id === id; });
-      if (!target || target.username !== user) {
-        alert("ยกเลิกได้เฉพาะการจองของตัวเองเท่านั้น");
-        renderGrid();
-        return;
-      }
+      var target = bookings.find(function (b) { return b.id === id; });
+      if (!target) return;
       if (!confirm("ยืนยันยกเลิกการจอง \"" + target.title + "\" ?")) return;
-      save("bookings", all.filter(function (b) { return b.id !== id; }));
-      renderGrid();
+      api("DELETE", "/api/bookings?id=" + encodeURIComponent(id))
+        .catch(handleError)
+        .then(loadBookings);
       return;
     }
 
@@ -358,25 +394,31 @@
       return;
     }
 
-    // อ่านข้อมูลล่าสุดอีกครั้งก่อนบันทึก กันจองซ้ำ (เช่นเปิดหลายแท็บ)
-    var bookings = getBookings();
-    var taken = bookings.some(function (b) {
-      return b.roomId === roomId && b.date === date && b.hour === hour;
-    });
-    if (taken) {
-      alert("ช่องนี้ถูกจองแล้ว");
-      renderGrid();
-      return;
-    }
-    bookings.push({ id: genId(), roomId: roomId, date: date, hour: hour, title: title, username: user });
-    save("bookings", bookings);
-    renderGrid();
+    api("POST", "/api/bookings", { roomId: roomId, date: date, hour: hour, title: title })
+      .catch(handleError)
+      .then(loadBookings);
   });
 
-  // ซิงก์เมื่อข้อมูลเปลี่ยนจากแท็บอื่น
-  window.addEventListener("storage", render);
+  // ดึงข้อมูลใหม่เป็นระยะ และเมื่อกลับมาที่แท็บ
+  setInterval(function () {
+    if (currentUser && !document.hidden) loadBookings();
+  }, REFRESH_MS);
+  document.addEventListener("visibilitychange", function () {
+    if (currentUser && !document.hidden) loadBookings();
+  });
 
-  render();
+  // ---------- เริ่มต้น: เช็กว่ายัง login อยู่ไหม ----------
+  api("GET", "/api/me").then(function (res) {
+    if (res.username) {
+      currentUser = res.username;
+      showBooking();
+    } else {
+      showLogin();
+    }
+  }).catch(function (err) {
+    showLogin();
+    showMsg(err.message, "error");
+  });
 </script>
 </body>
 </html>
